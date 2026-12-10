@@ -12,7 +12,7 @@ gate, doctor, import, and export for the machine payload.
     temporallock timeslate --chain FILE.jsonl --summary "..." --evidence "..."
     temporallock lattice FILE.jsonl [--json]
     temporallock click [--timestamp ISO] [--json [FILE]]
-    temporallock verify FILE.jsonl [--json]
+    temporallock verify FILE.jsonl [--anchor HEX] [--json]
     temporallock show FILE.jsonl
 
 Immutable timeslate lattice, hash-chained against StaticClock.
@@ -215,6 +215,11 @@ def _build_parser() -> HumanParser:
 
     p_ver = sub.add_parser("verify", help="Check that receipt links are intact.")
     p_ver.add_argument("file", help="JSONL chain path.")
+    p_ver.add_argument(
+        "--anchor",
+        default=None,
+        help="Trusted predecessor hash (64 lowercase hex) for a partial chain. Omit to require genesis.",
+    )
     p_ver.add_argument("--json", action="store_true", dest="as_json", help="Print the verify payload as JSON.")
 
     p_show = sub.add_parser("show", help="Print the receipts in a chain.")
@@ -524,7 +529,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not path.is_file():
                 return _not_found(path, "verify")
             chain = Chain.load(path)
-            result = chain.verify()
+            result = chain.verify(anchor=args.anchor)
             payload = {
                 "ok": result.ok,
                 "length": result.length,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -115,3 +116,120 @@ def test_append_require_existing_on_empty_raises(tmp_path: Path) -> None:
     chain = Chain((), path=tmp_path / "missing.jsonl")
     with pytest.raises(ChainError):
         chain.append("s", evidence="e", require_existing=True)
+
+
+def test_sec049_acknowledged_append_is_fsynced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC-049: a returned receipt has been fsynced, and a reload still has it."""
+    path = tmp_path / "c.jsonl"
+    calls: list[str] = []
+    real_fsync = os.fsync
+
+    def _wrap(fd: int) -> None:
+        try:
+            target = os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            target = ""
+        calls.append(target)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _wrap)
+    chain = _genesis(path)
+    assert any(str(path) == target for target in calls)
+    loaded = Chain.load(path)
+    assert len(loaded) == 1
+    assert loaded[0].hash == chain[0].hash
+    assert loaded.verify().ok
+
+    calls.clear()
+    second = chain.append("kept", evidence="e1", timestamp="2026-07-01T00:01:00Z")
+    assert any(str(path) == target for target in calls)
+    reloaded = Chain.load(path)
+    assert [rec.hash for rec in reloaded] == [chain[0].hash, second.hash]
+    assert reloaded.verify().ok
+
+
+def test_sec049_power_loss_before_fsync_is_incomplete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SEC-049: fsync failure is an incomplete commit, not an acknowledged receipt."""
+    path = tmp_path / "c.jsonl"
+    chain = _genesis(path)
+    before = path.read_bytes()
+    acknowledged = chain[0].hash
+
+    def _boom(_fd: int) -> None:
+        raise OSError("simulated power loss before durable commit")
+
+    monkeypatch.setattr(os, "fsync", _boom)
+    with pytest.raises(ChainError, match="incomplete commit"):
+        chain.append("lost", evidence="nope", timestamp="2026-07-01T00:01:00Z")
+    assert len(chain) == 1
+    assert chain[0].hash == acknowledged
+    assert path.read_bytes() == before
+    loaded = Chain.load(path)
+    assert len(loaded) == 1
+    assert loaded[0].hash == acknowledged
+    assert loaded.verify().ok
+
+
+def test_sec049_torn_tail_keeps_acknowledged_receipts(tmp_path: Path) -> None:
+    """SEC-049: a crash torn line does not hide receipts that already committed."""
+    path = tmp_path / "c.jsonl"
+    chain = _genesis(path)
+    path.write_bytes(path.read_bytes() + b'{"torn":')
+    loaded = Chain.load(path)
+    assert len(loaded) == 1
+    assert loaded[0].hash == chain[0].hash
+    result = loaded.verify()
+    assert not result.ok
+    assert any("incomplete commit" in err for err in result.errors)
+    with pytest.raises(ChainError, match="incomplete commit"):
+        loaded.append("after", evidence="e", timestamp="2026-07-01T00:01:00Z")
+    assert path.read_bytes().endswith(b'{"torn":')
+    broken = tmp_path / "mid.jsonl"
+    broken.write_text('{"not": json}\n{"also": "no"}\n', encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        Chain.load(broken)
+
+
+def test_sec054_wrong_genesis_rejected_partial_needs_anchor() -> None:
+    """SEC-054: full-chain mode rejects a wrong genesis; a suffix needs an anchor."""
+    anchor = "ab" * 32
+    first = Receipt.create(
+        summary="partial",
+        evidence="suffix",
+        confidence=1.0,
+        timestamp="2026-07-01T00:00:00Z",
+        prev_hash=anchor,
+    )
+    second = Receipt.create(
+        summary="next",
+        evidence="more",
+        confidence=1.0,
+        timestamp="2026-07-01T00:01:00Z",
+        prev_hash=first.hash,
+    )
+    chain = Chain((first, second))
+
+    full = chain.verify()
+    assert not full.ok
+    assert any("index 0" in err and "genesis" in err for err in full.errors)
+
+    wrong = chain.verify(anchor="cd" * 32)
+    assert not wrong.ok
+    assert any("index 0" in err and "anchor" in err for err in wrong.errors)
+
+    partial = chain.verify(anchor=anchor)
+    assert partial.ok
+    assert partial.errors == []
+
+    genesis = Receipt.create(
+        summary="g",
+        evidence="e",
+        confidence=1.0,
+        timestamp="2026-07-01T00:00:00Z",
+    )
+    assert genesis.prev_hash == GENESIS_PREV_HASH
+    assert Chain((genesis,)).verify().ok
+    anchored_genesis = Chain((genesis,)).verify(anchor=GENESIS_PREV_HASH)
+    assert anchored_genesis.ok
+    refused = Chain((genesis,)).verify(anchor=anchor)
+    assert not refused.ok

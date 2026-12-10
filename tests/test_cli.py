@@ -8,6 +8,7 @@ from pathlib import Path
 from temporallock import __version__
 from temporallock.cli import main
 from temporallock.chain import Chain
+from temporallock.receipt import Receipt
 
 
 def test_cli_version(capsys) -> None:
@@ -239,6 +240,31 @@ def test_cli_missing_genesis_args(capsys) -> None:
     err = capsys.readouterr().err
     assert "--chain" in err
     assert "Try:" in err
+
+
+def test_cli_verify_partial_chain_needs_anchor(tmp_path: Path, capsys) -> None:
+    path = tmp_path / "suffix.jsonl"
+    anchor = "ab" * 32
+    receipt = Receipt.create(
+        summary="suffix",
+        evidence="e",
+        confidence=1.0,
+        timestamp="2026-07-01T00:00:00Z",
+        prev_hash=anchor,
+    )
+    path.write_text(
+        json.dumps(receipt.to_dict(), sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+    assert main(["verify", str(path), "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert any("genesis" in err for err in payload["errors"])
+
+    assert main(["verify", str(path), "--anchor", anchor, "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["errors"] == []
 
 
 def test_cli_verify_human_default(tmp_path: Path, capsys) -> None:
