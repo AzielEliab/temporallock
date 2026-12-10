@@ -8,7 +8,9 @@ StaticClock click_index is a rollback and is refused.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
@@ -67,13 +69,88 @@ def _receipt_json_line(receipt: Receipt) -> str:
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def _append_line(path: Path, receipt: Receipt) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # Append-only: mode 'a' never rewrites earlier bytes.
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(_receipt_json_line(receipt))
-        fh.write("\n")
+def _require_anchor(anchor: str) -> str:
+    if (
+        not isinstance(anchor, str)
+        or len(anchor) != 64
+        or any(c not in "0123456789abcdef" for c in anchor)
+    ):
+        raise ChainError("trusted anchor must be 64 lowercase hex characters")
+    return anchor
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Sync the directory entry that names the chain file.
+
+    File-data sync does not cover a newly created name. Platforms that
+    cannot sync a directory are left as they are; the file data was
+    already synced.
+    """
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    fd = os.open(directory, flags)
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            unsupported = {
+                errno.EINVAL,
+                errno.EOPNOTSUPP,
+                getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+            }
+            if exc.errno in unsupported:
+                return
+            raise
+    finally:
+        os.close(fd)
+
+
+def _discard_unacked_tail(path: Path, before: int) -> None:
+    """Drop bytes past ``before``. Earlier lines stay."""
+    with path.open("ab") as fh:
+        fh.truncate(before)
         fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError:
+            pass
+
+
+def _incomplete_commit(exc: OSError) -> ChainError:
+    detail = exc.strerror or str(exc)
+    return ChainError(f"incomplete commit: receipt was not acknowledged ({detail})")
+
+
+def _append_line(path: Path, receipt: Receipt) -> None:
+    """Append one JSONL line and fsync it before returning.
+
+    The line is acknowledged only after ``os.fsync`` on the file (and
+    the parent directory) returns. If either sync fails, the new tail is
+    discarded and ``ChainError`` reports an incomplete commit. Earlier
+    lines are not rewritten. Mode ``ab`` never rewrites those bytes.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = (_receipt_json_line(receipt) + "\n").encode("utf-8")
+    with path.open("ab") as fh:
+        before = fh.tell()
+        fh.write(payload)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except OSError as exc:
+            fh.truncate(before)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+            raise _incomplete_commit(exc) from exc
+    try:
+        _fsync_dir(path.parent)
+    except OSError as exc:
+        _discard_unacked_tail(path, before)
+        raise _incomplete_commit(exc) from exc
 
 
 class Chain:
@@ -86,6 +163,8 @@ class Chain:
     ) -> None:
         self._receipts: tuple[Receipt, ...] = tuple(receipts or ())
         self._path: Path | None = Path(path) if path is not None else None
+        # A trailing torn line is not a receipt. Earlier lines stay loaded.
+        self._incomplete_commit = False
 
     @property
     def path(self) -> Path | None:
@@ -134,19 +213,30 @@ class Chain:
     def load(cls, path: str | Path) -> "Chain":
         """Read a JSONL file (core fields). Extra keys are ignored.
 
-        After load the file is only ever opened again in mode ``'a'``.
-        Does not rewrite. Call ``verify()`` to check hashes and links.
+        A trailing line that is not JSON is an incomplete commit: earlier
+        receipts are kept and ``verify()`` reports it. A broken line
+        earlier in the file still raises. This does not rewrite the file.
+        Call ``verify()`` to check hashes and links.
         """
         path = Path(path)
         receipts: list[Receipt] = []
+        incomplete = False
         if path.is_file():
             text = path.read_text(encoding="utf-8")
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                receipts.append(Receipt.from_dict(json.loads(line)))
-        return cls(receipts, path=path)
+            nonempty = [line.strip() for line in text.splitlines() if line.strip()]
+            for index, line in enumerate(nonempty):
+                try:
+                    receipts.append(Receipt.from_dict(json.loads(line)))
+                except json.JSONDecodeError:
+                    # Only a torn tail is an incomplete commit. A broken
+                    # line earlier in the file is still corruption.
+                    if index == len(nonempty) - 1:
+                        incomplete = True
+                        break
+                    raise
+        chain = cls(receipts, path=path)
+        chain._incomplete_commit = incomplete
+        return chain
 
     @classmethod
     def genesis(
@@ -195,7 +285,15 @@ class Chain:
         If ``require_existing`` is true (CLI ``append``), the chain must
         already contain at least one receipt. A decreasing StaticClock
         ``click_index`` is a rollback and raises ``LatticeError``.
+
+        When a path is set, the receipt is acknowledged only after the
+        line is fsynced. A failed sync raises ``ChainError`` (incomplete
+        commit) and leaves this chain unchanged.
         """
+        if self._incomplete_commit:
+            raise ChainError(
+                "incomplete commit: trailing line is not a receipt; not appending after it"
+            )
         if require_existing and not self._receipts:
             raise ChainError("chain does not exist or is empty; use genesis")
         prev_rec = self._receipts[-1] if self._receipts else None
@@ -220,15 +318,27 @@ class Chain:
         self._receipts = self._receipts + (receipt,)
         return receipt
 
-    def verify(self) -> VerifyResult:
-        """Walk the chain. Check each hash and each consecutive link.
+    def verify(self, *, anchor: str | None = None) -> VerifyResult:
+        """Walk the chain. Check each hash and each predecessor link.
+
+        Full-chain mode (``anchor`` omitted): the first receipt must name
+        the genesis predecessor (64 zero hex characters). Any other
+        predecessor is a wrong genesis.
+
+        Anchored partial-chain mode (``anchor`` set to a trusted
+        predecessor hash): the receipts are a suffix. The first receipt
+        must name that anchor. A partial chain is not accepted without it.
 
         Forks stored as a single linear JSONL will fail the consecutive
         link check (store divergent chains separately). Hash mismatches
         and broken prev_hash links are errors. Forks themselves are not
         a verdict; see ``forks()``.
         """
+        if anchor is not None:
+            anchor = _require_anchor(anchor)
         errors: list[str] = []
+        if self._incomplete_commit:
+            errors.append("incomplete commit: trailing line is not a receipt")
         n = len(self._receipts)
         first = self._receipts[0].hash if n else None
         last = self._receipts[-1].hash if n else None
@@ -240,6 +350,15 @@ class Chain:
                     f"index {i}: stored hash {rec.hash} != recomputed {expected}"
                 )
             if i == 0:
+                if anchor is None:
+                    if rec.prev_hash != GENESIS_PREV_HASH:
+                        errors.append(
+                            f"index 0: prev_hash {rec.prev_hash} != genesis {GENESIS_PREV_HASH}"
+                        )
+                elif rec.prev_hash != anchor:
+                    errors.append(
+                        f"index 0: prev_hash {rec.prev_hash} != trusted anchor {anchor}"
+                    )
                 continue
             prev = self._receipts[i - 1]
             if rec.prev_hash != prev.hash:
